@@ -6,6 +6,7 @@ import { geminiLiveService } from '../services/geminiLive.service';
 import { ScanModel, AssistiveMode } from '../models/scan.model';
 import { saveToHistoryFallback } from './history.route';
 import { ApiResponse } from '../utils/apiResponse';
+import { env } from '../config/env';
 import { logger } from '../utils/logger';
 
 const visionRouter = Router();
@@ -23,7 +24,7 @@ visionRouter.get('/status', async (_req: Request, res: Response) => {
       geminiLive: {
         available: geminiLiveService.isConfigured(),
         activeSessions: geminiLiveService.getActiveSessionsCount(),
-        primaryModel: process.env.GEMINI_LIVE_MODEL || 'gemini-3.1-flash-live-preview',
+        primaryModel: env.GEMINI_LIVE_MODEL,
       },
     };
     return ApiResponse.success(res, enrichedStatus, 'AI Provider status retrieved');

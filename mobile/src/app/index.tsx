@@ -15,6 +15,7 @@ import { apiService, AssistiveMode } from "../services/api";
 import { speechService } from "../services/speech";
 import { hapticService } from "../services/haptics";
 import { irisWebSocket } from "../services/websocket";
+import { useLiveSession } from "../hooks/useLiveSession";
 
 let ExpoSpeechRecognitionModule: any = null;
 try {
@@ -137,11 +138,6 @@ const MENU_ACTIONS = [
   { id: "settings", title: "Settings", image: "gearshape" },
 ] as const;
 
-const LIVE_FRAME_GAP_MS = 800;
-const LIVE_FAILURES_BEFORE_WARNING = 4;
-const LIVE_LOST_MESSAGE =
-  "Live guidance has stopped working. I'll keep trying to reconnect.";
-
 export default function IrisHomeScreen() {
   const router = useRouter();
   const [permission, requestPermission] = useCameraPermissions();
@@ -159,24 +155,25 @@ export default function IrisHomeScreen() {
     aiState,
     setAiState,
     isLiveScanning,
-    liveStreamingTranscript,
-    appendLiveStreamingTranscript,
-    clearLiveStreamingTranscript,
+    liveEngine,
+    liveMuted,
+    liveHeard,
+    liveSaid,
     toggleLiveScanning,
+    toggleLiveMuted,
     torchOn,
     toggleTorch,
     currentDescription,
     setCurrentDescription,
-    receiveLiveUpdate,
-    clearCurrentDescription,
     speakDescription,
-    stopSpeaking,
   } = useIrisStore();
+
+  useLiveSession(cameraRef);
 
   useEffect(() => {
     irisWebSocket.connect();
     speechService.announce(
-      "Welcome to IRIS AI. Tap Describe, or turn on Live for continuous guidance.",
+      "Welcome to IRIS AI. Tap Describe, or turn on Live to walk and talk with me.",
     );
   }, []);
 
@@ -192,38 +189,17 @@ export default function IrisHomeScreen() {
 
   useEffect(() => {
     const unsubscribe = irisWebSocket.subscribe({
-      onTranscriptionChunk: (chunk, fullText) => {
-        appendLiveStreamingTranscript(chunk, fullText);
-        setIsProcessing(false);
-      },
       onDescription: (data) => {
-        if (data.live) {
-          receiveLiveUpdate(data);
-          return;
-        }
         queryPendingRef.current = false;
         setCurrentDescription(data);
-        clearLiveStreamingTranscript();
         setIsProcessing(false);
       },
       onError: (source) => {
         if (source === "query") reportFailure();
-        else if (useIrisStore.getState().isLiveScanning) {
-          hapticService.error();
-          speechService.announce(LIVE_LOST_MESSAGE);
-        }
       },
       onStatusChange: (status) => {
         // A question sent on a dropped connection will never be answered
         if (status !== "connected" && queryPendingRef.current) reportFailure();
-      },
-      onHazardAlert: () => {
-        hapticService.warning();
-      },
-      onInterrupted: () => {
-        stopSpeaking();
-        clearLiveStreamingTranscript();
-        hapticService.tap();
       },
     });
     return () => {
@@ -236,10 +212,13 @@ export default function IrisHomeScreen() {
     if (!ExpoSpeechRecognitionModule?.addListener) return;
     const subs = [
       ExpoSpeechRecognitionModule.addListener("result", (event: any) => {
+        // Live listens through its own hook
+        if (useIrisStore.getState().isLiveScanning) return;
         const transcript = event?.results?.[0]?.transcript;
         if (transcript) speechTextRef.current = transcript;
       }),
       ExpoSpeechRecognitionModule.addListener("end", () => {
+        if (useIrisStore.getState().isLiveScanning) return;
         setIsListening(false);
         const text = speechTextRef.current.trim();
         speechTextRef.current = "";
@@ -286,49 +265,6 @@ export default function IrisHomeScreen() {
     [],
   );
 
-  // Live guidance: send frames one after another until Live is turned off
-  useEffect(() => {
-    if (!isLiveScanning) return;
-    let cancelled = false;
-
-    const run = async () => {
-      let failures = 0;
-      while (!cancelled) {
-        // Read fresh state each time so a mode change or question applies to the next frame
-        const { activeMode: mode, aiState } = useIrisStore.getState();
-        const userIsAsking = aiState === "listening" || aiState === "thinking";
-
-        if (!userIsAsking && cameraRef.current) {
-          try {
-            if (irisWebSocket.getStatus() !== "connected") {
-              throw new Error("Not connected to the server");
-            }
-            const frame = await captureFrame(
-              cameraRef.current,
-              mode === "read" ? 1600 : 1024,
-            );
-            if (cancelled) return;
-            irisWebSocket.sendFrame(frame, mode);
-            failures = 0;
-          } catch (err) {
-            failures += 1;
-            console.warn("Live frame error:", err);
-            if (failures === LIVE_FAILURES_BEFORE_WARNING) {
-              hapticService.error();
-              speechService.announce(LIVE_LOST_MESSAGE);
-            }
-          }
-        }
-        await new Promise((resolve) => setTimeout(resolve, LIVE_FRAME_GAP_MS));
-      }
-    };
-    run();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isLiveScanning]);
-
   const handleDescribePress = () => {
     if (isProcessing) return;
     captureAndAnalyze(activeMode);
@@ -343,7 +279,24 @@ export default function IrisHomeScreen() {
     lastTapRef.current = now;
   };
 
+  const handleLivePress = () => {
+    // Live needs the microphone, so a question being asked is cancelled first
+    if (isListening) {
+      speechTextRef.current = "";
+      setIsListening(false);
+      setAiState("idle");
+      try {
+        ExpoSpeechRecognitionModule?.abort();
+      } catch {}
+    }
+    toggleLiveScanning();
+  };
+
   const handleMicPress = async () => {
+    if (isLiveScanning) {
+      toggleLiveMuted();
+      return;
+    }
     if (isListening) {
       setIsListening(false);
       setAiState("idle");
@@ -442,10 +395,16 @@ export default function IrisHomeScreen() {
     );
   }
 
-  const bannerText =
-    isLiveScanning && liveStreamingTranscript
-      ? liveStreamingTranscript
-      : currentDescription?.spokenSummary;
+  const isLiveListening = isLiveScanning && !liveMuted;
+  const liveCaption = [liveHeard && `You: ${liveHeard}`, liveSaid && `Iris: ${liveSaid}`]
+    .filter(Boolean)
+    .join("\n");
+  const bannerText = isLiveScanning
+    ? liveCaption
+    : currentDescription?.spokenSummary;
+  const replayText = isLiveScanning
+    ? liveSaid
+    : currentDescription?.spokenSummary;
 
   return (
     <View style={{ flex: 1, backgroundColor: "#000" }}>
@@ -463,6 +422,10 @@ export default function IrisHomeScreen() {
           facing="back"
           enableTorch={torchOn}
           autofocus="on"
+          // Live needs fresh frames more than full-size photos; reading needs the detail
+          pictureSize={
+            isLiveScanning && activeMode !== "read" ? "1280x720" : undefined
+          }
         />
       </Pressable>
 
@@ -514,7 +477,7 @@ export default function IrisHomeScreen() {
                     letterSpacing: 0.8,
                   }}
                 >
-                  LIVE
+                  {liveEngine === "connecting" ? "CONNECTING" : "LIVE"}
                 </Text>
               </View>
             ) : null}
@@ -598,8 +561,7 @@ export default function IrisHomeScreen() {
                 icon="speaker.wave.2.fill"
                 label="Replay description"
                 onPress={() => {
-                  if (currentDescription?.spokenSummary)
-                    speakDescription(currentDescription.spokenSummary);
+                  if (replayText) speakDescription(replayText);
                 }}
               />
               <IconButton
@@ -631,14 +593,9 @@ export default function IrisHomeScreen() {
               label="Live"
               active={isLiveScanning}
               activeColor={colors.systemGreen as string}
-              onPress={() => {
-                hapticService.tap();
-                toggleLiveScanning();
-              }}
-              accessibilityLabel={
-                isLiveScanning ? "Live guidance on" : "Live guidance off"
-              }
-              accessibilityHint="Toggles continuous scene guidance"
+              onPress={handleLivePress}
+              accessibilityLabel={isLiveScanning ? "Live on" : "Live off"}
+              accessibilityHint="Talk hands-free and get danger warnings while you walk"
             />
 
             <Pressable
@@ -681,15 +638,33 @@ export default function IrisHomeScreen() {
             </Pressable>
 
             <ActionCircle
-              icon="mic.fill"
-              label={isListening ? "Listening" : "Ask"}
-              active={isListening}
+              icon={isLiveScanning && liveMuted ? "mic.slash.fill" : "mic.fill"}
+              label={
+                isLiveScanning
+                  ? liveMuted
+                    ? "Muted"
+                    : "Listening"
+                  : isListening
+                    ? "Listening"
+                    : "Ask"
+              }
+              active={isListening || isLiveListening}
               activeColor={colors.accent as string}
               onPress={handleMicPress}
               accessibilityLabel={
-                isListening ? "Listening. Tap to stop" : "Ask a question"
+                isLiveScanning
+                  ? liveMuted
+                    ? "Microphone muted"
+                    : "Microphone on"
+                  : isListening
+                    ? "Listening. Tap to stop"
+                    : "Ask a question"
               }
-              accessibilityHint="Ask something about what the camera sees"
+              accessibilityHint={
+                isLiveScanning
+                  ? "Mutes or unmutes your microphone. Danger warnings stay on"
+                  : "Ask something about what the camera sees"
+              }
             />
           </GlassSurface>
         </SafeAreaView>
@@ -722,9 +697,7 @@ export default function IrisHomeScreen() {
               variant="filled"
               onPress={() => {
                 hapticService.tap();
-                if (currentDescription?.spokenSummary) {
-                  speakDescription(currentDescription.spokenSummary);
-                }
+                if (replayText) speakDescription(replayText);
               }}
             />
             <Button

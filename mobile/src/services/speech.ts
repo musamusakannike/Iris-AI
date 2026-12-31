@@ -24,7 +24,8 @@ export interface VoiceInfo {
 class SpeechService {
   private isSpeaking = false;
   private utteranceId = 0;
-  private onFinished?: () => void;
+  private alertUntil = 0;
+  private recentSpeech = { text: '', endedAt: 0 };
   private currentRate = 1.0;
   private currentPitch = 1.0;
   private currentVoice?: string;
@@ -35,11 +36,6 @@ class SpeechService {
     this.currentRate = rate;
     this.currentPitch = pitch;
     this.currentVoice = voice && voice !== 'default' ? voice : undefined;
-  }
-
-  /** Called whenever an utterance plays to the end (not when it is interrupted) */
-  public setOnFinished(callback: () => void): void {
-    this.onFinished = callback;
   }
 
   /**
@@ -207,6 +203,11 @@ class SpeechService {
    */
   public async speak(text: string, options?: SpeechOptions): Promise<void> {
     if (!text || text.trim().length === 0) return;
+    // Never talk over a warning
+    if (this.isAlerting()) {
+      options?.onDone?.();
+      return;
+    }
 
     // Late callbacks from an interrupted utterance must not affect the one that replaced it
     const id = ++this.utteranceId;
@@ -226,8 +227,8 @@ class SpeechService {
         onDone: () => {
           if (!isCurrent()) return;
           this.isSpeaking = false;
+          this.recentSpeech.endedAt = Date.now();
           options?.onDone?.();
-          this.onFinished?.();
         },
         onStopped: () => {
           if (isCurrent()) this.isSpeaking = false;
@@ -236,7 +237,6 @@ class SpeechService {
           if (!isCurrent()) return;
           this.isSpeaking = false;
           options?.onError?.(err);
-          this.onFinished?.();
         },
       };
 
@@ -257,11 +257,55 @@ class SpeechService {
       }
 
       if (!isCurrent()) return;
+      this.recentSpeech = { text, endedAt: 0 };
       Speech.speak(text, speakOptions);
     } catch (error) {
       this.isSpeaking = false;
       console.warn('Error in SpeechService.speak:', error);
     }
+  }
+
+  /**
+   * Speak a warning right now: cuts off anything else and waits for nothing.
+   * Call warmUp() beforehand so the voice is already known.
+   */
+  public speakAlert(text: string): void {
+    const id = ++this.utteranceId;
+    const finish = () => {
+      if (id !== this.utteranceId) return;
+      this.isSpeaking = false;
+      this.alertUntil = 0;
+      this.recentSpeech.endedAt = Date.now();
+    };
+    this.isSpeaking = true;
+    // Upper limit, in case the phone never reports that the warning finished
+    this.alertUntil = Date.now() + 3000;
+    this.recentSpeech = { text, endedAt: 0 };
+    Speech.stop().catch(() => {});
+    Speech.speak(text, {
+      rate: Math.max(1.15, this.currentRate),
+      pitch: this.currentPitch,
+      language: 'en-US',
+      voice: this.currentVoice ?? this.bestEnhancedVoiceId,
+      onDone: finish,
+      onStopped: finish,
+      onError: finish,
+    });
+  }
+
+  public isAlerting(): boolean {
+    return Date.now() < this.alertUntil;
+  }
+
+  /** Look up the best voice ahead of time, so the first warning is not delayed by it */
+  public async warmUp(): Promise<void> {
+    if (!this.currentVoice && !this.bestEnhancedVoiceId) await this.getBestEnhancedVoice();
+  }
+
+  /** What was just said out loud, so the microphone hearing it can be recognized */
+  public getRecentSpeech(): string {
+    const { text, endedAt } = this.recentSpeech;
+    return endedAt && Date.now() - endedAt > 1500 ? '' : text;
   }
 
   /**
@@ -296,7 +340,7 @@ class SpeechService {
     } catch {
       // Fallback
     } finally {
-      this.isSpeaking = false;
+      if (!this.isAlerting()) this.isSpeaking = false;
     }
   }
 

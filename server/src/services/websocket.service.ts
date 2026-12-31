@@ -2,28 +2,31 @@ import { Server as HttpServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { logger } from '../utils/logger';
 import { aiVisionService } from './aiVision.service';
-import { geminiLiveService } from './geminiLive.service';
-import { openRouterService, LiveFrameResult } from './openrouter.service';
+import { geminiLiveService, LiveTurn } from './geminiLive.service';
+import { openRouterService } from './openrouter.service';
+import { WalkGuard } from './walkGuard.service';
 import { env } from '../config/env';
-import { ScanModel, AssistiveMode } from '../models/scan.model';
+import { ScanModel, AssistiveMode, HazardLevel } from '../models/scan.model';
 
-/** Failed live frames in a row before the user is told guidance has stopped */
-const MAX_LIVE_FAILURES = 3;
+/** Earlier questions the fallback conversation remembers */
+const REMEMBERED_TURNS = 4;
 
-/** Replaced on stop, mode change or question; results for a replaced state are discarded */
-interface LiveState {
-  /** A frame is being analyzed. Each turn has its own state, so old requests never block it */
-  busy: boolean;
-  lastStartedAt: number;
-  lastSpoken?: string;
-  failures: number;
+/** Everything belonging to one Live session. Replaced on start, removed on stop. */
+interface LiveSession {
+  guard: WalkGuard;
+  mode: AssistiveMode;
+  turns: LiveTurn[];
+  /** Where the user asked to be guided */
+  goal?: string;
+  /** Only the newest question gets answered */
+  questionId: number;
 }
 
 export class WebSocketService {
   private static instance: WebSocketService;
   private wss: WebSocketServer | null = null;
   private clients: Set<WebSocket> = new Set();
-  private liveStates: Map<WebSocket, LiveState> = new Map();
+  private liveSessions: Map<WebSocket, LiveSession> = new Map();
 
   private constructor() {}
 
@@ -42,7 +45,6 @@ export class WebSocketService {
 
     this.wss.on('connection', (ws: WebSocket, req) => {
       this.clients.add(ws);
-      this.resetLive(ws);
 
       const ip = req.socket.remoteAddress;
       logger.info(`🔌 WebSocket client connected [IP: ${ip}]. Total active: ${this.clients.size}`);
@@ -65,9 +67,8 @@ export class WebSocketService {
       });
 
       ws.on('close', () => {
-        geminiLiveService.closeSession(ws);
+        this.stopLive(ws);
         this.clients.delete(ws);
-        this.liveStates.delete(ws);
         logger.info(`🔌 WebSocket client disconnected. Total active: ${this.clients.size}`);
       });
 
@@ -94,75 +95,44 @@ export class WebSocketService {
         });
         break;
 
-      case 'START_LIVE_SESSION': {
-        const mode = (message.mode as AssistiveMode) || 'explore';
-        logger.info(`✨ Client requested START_LIVE_SESSION with mode: ${mode}`);
-        this.resetLive(ws);
-        const sessionState = geminiLiveService.isConfigured()
-          ? await geminiLiveService.getOrCreateSession(ws, mode)
-          : null;
-        this.sendToClient(ws, {
-          type: 'STATUS_UPDATE',
-          status: 'LIVE_ACTIVE',
-          provider: sessionState ? 'gemini-live' : env.AI_PROVIDER,
-          message: sessionState
-            ? `Gemini Live active (${sessionState.model})`
-            : 'Live guidance active',
-          timestamp: new Date().toISOString(),
-        });
+      case 'START_LIVE_SESSION':
+        await this.startLive(ws, (message.mode as AssistiveMode) || 'explore');
         break;
-      }
 
-      case 'STOP_LIVE_SESSION': {
-        logger.info('🛑 Client requested STOP_LIVE_SESSION');
-        this.resetLive(ws);
-        geminiLiveService.closeSession(ws);
-        this.sendToClient(ws, {
-          type: 'STATUS_UPDATE',
-          status: 'LIVE_STOPPED',
-          timestamp: new Date().toISOString(),
-        });
+      case 'STOP_LIVE_SESSION':
+        this.stopLive(ws);
         break;
-      }
 
       case 'MODE_CHANGE': {
-        const mode = (message.mode as AssistiveMode) || 'explore';
-        logger.info(`🔄 Mode change received: ${mode}`);
-        this.resetLive(ws);
-        await geminiLiveService.handleModeChange(ws, mode);
+        const live = this.liveSessions.get(ws);
+        if (live) live.mode = (message.mode as AssistiveMode) || 'explore';
         break;
       }
+
+      case 'AUDIO_INPUT':
+        if (typeof message.audio === 'string') geminiLiveService.sendAudio(ws, message.audio);
+        break;
 
       case 'FRAME_STREAM': {
-        // Continuous live camera stream frame
-        const imageBase64 = message.image as string;
-        const mode = (message.mode as AssistiveMode) || 'explore';
-
-        if (!imageBase64) {
-          return;
-        }
-
-        // 1. Prioritize Gemini Live real-time bidirectional stream
-        if (geminiLiveService.isConfigured()) {
-          const handled = await geminiLiveService.handleFrame(ws, imageBase64, mode);
-          if (handled) {
-            return;
-          }
-        }
-
-        // 2. Snapshot-based live guidance for every other provider
-        await this.handleLiveFrame(ws, imageBase64, mode);
+        const live = this.liveSessions.get(ws);
+        const image = message.image;
+        // Tells the phone how well the connection keeps up, so it never queues old frames
+        this.sendToClient(ws, { type: 'FRAME_ACK', id: message.id });
+        if (!live || typeof image !== 'string' || !image) return;
+        geminiLiveService.sendFrame(ws, image);
+        await live.guard.handleFrame(image, live.mode);
         break;
       }
+
+      case 'LIVE_QUESTION':
+        await this.answerLiveQuestion(ws, String(message.question || ''), message.image as string);
+        break;
 
       case 'VOICE_QUERY': {
         // User asked a question verbally or typed while pointing camera
         const imageBase64 = message.image as string;
         const question = (message.question as string) || 'What is in front of me?';
         const mode = (message.mode as AssistiveMode) || 'ask';
-
-        // The answer takes priority over any live update still being generated
-        this.resetLive(ws, true);
 
         this.sendToClient(ws, {
           type: 'STATUS_UPDATE',
@@ -171,15 +141,6 @@ export class WebSocketService {
           timestamp: new Date().toISOString(),
         });
 
-        // 1. Try Gemini Live query first
-        if (geminiLiveService.isConfigured()) {
-          const handled = await geminiLiveService.handleVoiceQuery(ws, question, imageBase64, mode);
-          if (handled) {
-            return;
-          }
-        }
-
-        // 2. Fallback to AI Vision REST
         try {
           const result = await aiVisionService.analyzeAssistiveImage(
             imageBase64 || '',
@@ -230,111 +191,116 @@ export class WebSocketService {
   }
 
   /**
-   * Start a new live turn. Anything still in flight from the previous turn is discarded.
+   * Live runs two independent lanes: Walk Guard watches for danger and speaks up by itself,
+   * while the conversation only answers. Neither waits for the other.
    */
-  private resetLive(ws: WebSocket, keepContext = false): void {
-    const previous = this.liveStates.get(ws);
-    this.liveStates.set(ws, {
-      busy: false,
-      lastStartedAt: 0,
-      lastSpoken: keepContext ? previous?.lastSpoken : undefined,
-      failures: 0,
+  private async startLive(ws: WebSocket, mode: AssistiveMode): Promise<void> {
+    this.stopLive(ws);
+    const live: LiveSession = {
+      mode,
+      turns: [],
+      questionId: 0,
+      guard: new WalkGuard({
+        onDanger: ({ kind, say, distance }) => {
+          logger.info(`⚠️ Danger (${kind}, ${distance}): ${say}`);
+          this.sendToClient(ws, { type: 'DANGER', kind, say, distance });
+          this.saveLiveScan(live.mode, say, distance === 'near' ? 'high' : 'medium');
+        },
+        onNotice: ({ kind, say }) => {
+          this.sendToClient(ws, { type: 'NOTICE', kind, say });
+          this.saveLiveScan(live.mode, say, 'none');
+        },
+        onGuide: (say, isForDanger) => {
+          logger.info(`🧭 Guide: ${say}`);
+          this.sendToClient(ws, { type: 'GUIDE', say, isForDanger });
+        },
+        onChecked: (view) => this.sendToClient(ws, { type: 'GUARD_STATUS', view }),
+      }),
+    };
+    this.liveSessions.set(ws, live);
+
+    const model = await geminiLiveService.start(ws, {
+      send: (payload) => this.sendToClient(ws, payload),
+      onTurn: (turn) => {
+        live.turns.push(turn);
+        this.saveLiveScan('ask', turn.answer, 'none', turn.question);
+      },
+      onGoal: (goal) => this.setGoal(live, goal),
+      onLost: (reason) => {
+        logger.warn(`Gemini Live lost, using the fallback conversation: ${reason}`);
+        this.sendToClient(ws, { type: 'LIVE_ENGINE', engine: 'fallback' });
+      },
     });
+    if (this.liveSessions.get(ws) !== live) return;
+    logger.info(`Live started: ${model ?? 'fallback conversation'}`);
+    this.sendToClient(ws, { type: 'LIVE_ENGINE', engine: model ? 'gemini' : 'fallback' });
   }
 
-  /**
-   * Analyze one live frame. Frames arriving while one is in progress are dropped, so the
-   * user always hears about a recent view and updates never arrive out of order.
-   */
-  private async handleLiveFrame(
-    ws: WebSocket,
-    imageBase64: string,
-    mode: AssistiveMode
-  ): Promise<void> {
-    const state = this.liveStates.get(ws);
-    const now = Date.now();
-    if (!state || state.busy || now - state.lastStartedAt < env.LIVE_MIN_INTERVAL_MS) {
-      return;
-    }
-    state.busy = true;
-    state.lastStartedAt = now;
+  private setGoal(live: LiveSession, goal?: string): void {
+    logger.info(`🧭 Goal: ${goal ?? 'none'}`);
+    live.goal = goal;
+    live.guard.setGoal(goal);
+  }
+
+  private stopLive(ws: WebSocket): void {
+    this.liveSessions.get(ws)?.guard.stop();
+    this.liveSessions.delete(ws);
+    geminiLiveService.stop(ws);
+  }
+
+  /** Fallback conversation: the phone turns speech into text and reads the answer aloud */
+  private async answerLiveQuestion(ws: WebSocket, question: string, image = ''): Promise<void> {
+    const live = this.liveSessions.get(ws);
+    if (!live || !question.trim()) return;
+    const questionId = ++live.questionId;
+    const isCurrent = (): boolean =>
+      this.liveSessions.get(ws) === live && live.questionId === questionId;
 
     try {
-      const result = await this.describeFrame(imageBase64, mode, state.lastSpoken);
-      if (this.liveStates.get(ws) !== state) return;
-      state.failures = 0;
-
-      if (!result.changed || !result.spokenSummary.trim()) return;
-      state.lastSpoken = result.spokenSummary;
-
-      const timestamp = new Date().toISOString();
-      this.sendToClient(ws, {
-        type: 'AI_DESCRIPTION',
-        mode,
-        live: true,
-        spokenSummary: result.spokenSummary,
-        response: result.spokenSummary,
-        hazardLevel: result.hazardLevel,
-        hazardDetails: result.hazardDetails,
-        detectedEntities: [],
-        tags: ['live', mode],
-        provider: env.AI_PROVIDER,
-        timestamp,
-      });
-
-      if (result.hazardLevel === 'medium' || result.hazardLevel === 'high') {
-        this.sendToClient(ws, {
-          type: 'HAZARD_ALERT',
-          hazardLevel: result.hazardLevel,
-          details: result.hazardDetails || result.spokenSummary,
-          timestamp,
-        });
+      let answer: string;
+      if (env.OPENROUTER_API_KEY) {
+        const earlier = live.turns.slice(-REMEMBERED_TURNS);
+        const reply = await openRouterService.answerLive(image, question, earlier, live.goal);
+        answer = reply.answer;
+        if (isCurrent() && reply.goalAction === 'set' && reply.goal) this.setGoal(live, reply.goal);
+        if (isCurrent() && reply.goalAction === 'clear') this.setGoal(live);
+      } else {
+        const analysis = await aiVisionService.analyzeAssistiveImage(
+          image,
+          'image/jpeg',
+          'ask',
+          question
+        );
+        answer = analysis.spokenSummary;
       }
-
-      ScanModel.create({
-        mode,
-        response: result.spokenSummary,
-        spokenSummary: result.spokenSummary,
-        hazardLevel: result.hazardLevel,
-        hazardDetails: result.hazardDetails,
-        detectedEntities: [],
-        tags: ['live', mode],
-      }).catch((dbErr) => {
-        logger.debug('Non-blocking DB save error for live frame:', dbErr.message);
-      });
+      if (!isCurrent()) return;
+      if (answer) {
+        live.turns.push({ question, answer });
+        this.saveLiveScan('ask', answer, 'none', question);
+      }
+      this.sendToClient(ws, { type: 'LIVE_ANSWER', question, answer });
     } catch (err: any) {
-      if (this.liveStates.get(ws) !== state) return;
-      state.failures += 1;
-      logger.error(`Live frame failed (${state.failures} in a row): ${err?.message || err}`);
-      if (state.failures === MAX_LIVE_FAILURES) {
-        // Describe the scene afresh on recovery so the user hears that guidance is back
-        state.lastSpoken = undefined;
-        this.sendToClient(ws, {
-          type: 'ERROR',
-          source: 'live',
-          message: 'Live guidance is not working right now.',
-        });
-      }
-    } finally {
-      state.busy = false;
+      logger.error(`Live question failed: ${err?.message || err}`);
+      if (isCurrent()) this.sendToClient(ws, { type: 'ERROR', source: 'live' });
     }
   }
 
-  private async describeFrame(
-    imageBase64: string,
+  private saveLiveScan(
     mode: AssistiveMode,
-    lastSpoken?: string
-  ): Promise<LiveFrameResult> {
-    if (env.AI_PROVIDER === 'openrouter') {
-      return openRouterService.describeLiveFrame(imageBase64, mode, lastSpoken);
-    }
-    const result = await aiVisionService.analyzeAssistiveImage(imageBase64, 'image/jpeg', mode);
-    return {
-      changed: result.spokenSummary !== lastSpoken,
-      spokenSummary: result.spokenSummary,
-      hazardLevel: result.hazardLevel,
-      hazardDetails: result.hazardDetails || '',
-    };
+    text: string,
+    hazardLevel: HazardLevel,
+    prompt?: string
+  ): void {
+    ScanModel.create({
+      mode,
+      prompt,
+      response: text,
+      spokenSummary: text,
+      hazardLevel,
+      hazardDetails: hazardLevel === 'none' ? '' : text,
+      detectedEntities: [],
+      tags: ['live', mode],
+    }).catch((err) => logger.debug(`Live history was not saved: ${err.message}`));
   }
 
   /**
@@ -371,7 +337,7 @@ export class WebSocketService {
         client.terminate();
       }
       this.clients.clear();
-      this.liveStates.clear();
+      for (const client of this.liveSessions.keys()) this.stopLive(client);
 
       this.wss.close(() => {
         logger.info('WebSocket server closed.');

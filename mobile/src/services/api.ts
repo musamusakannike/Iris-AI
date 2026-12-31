@@ -16,8 +16,6 @@ export interface VisionResponse {
   detectedEntities?: string[];
   tags?: string[];
   createdAt: string;
-  /** Continuous Live mode update rather than an answer the user asked for */
-  live?: boolean;
 }
 
 export interface UserSettings {

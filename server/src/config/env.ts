@@ -13,7 +13,8 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(8).default('lumina_eye_jwt_secret_development_key_12345'),
   JWT_EXPIRES_IN: z.string().default('7d'),
   GEMINI_API_KEY: z.string().optional(),
-  GEMINI_LIVE_MODEL: z.string().default('gemini-3.1-flash-live-preview'),
+  GEMINI_LIVE_MODEL: z.string().default('gemini-4-live'),
+  GEMINI_LIVE_FALLBACK_MODEL: z.string().default('gemini-3.8-live'),
   AI_PROVIDER: z
     .enum(['openrouter', 'ollama', 'gemini', 'openai-compatible', 'mock'])
     .default('openrouter'),
@@ -21,8 +22,11 @@ const envSchema = z.object({
   OPENROUTER_MODEL: z.string().default('anthropic/claude-haiku-5.5'),
   OPENROUTER_FALLBACK_MODEL: z.string().default('openai/gpt-6-luna'),
   OPENROUTER_LIVE_MODEL: z.string().default('openai/gpt-6-luna'),
-  // Minimum gap between live frames sent to the model; lower is more responsive but costs more
-  LIVE_MIN_INTERVAL_MS: z.coerce.number().int().min(500).default(2500),
+  // Danger checks. Claude Haiku mistook stairs down for up in tests, so do not use it here
+  OPENROUTER_GUARD_MODEL: z.string().default('google/gemini-3.1-flash-lite'),
+  OPENROUTER_GUARD_BACKUP_MODEL: z.string().default('openai/gpt-6-luna'),
+  // Minimum gap between Walk Guard checks; lower is more responsive but costs more
+  LIVE_MIN_INTERVAL_MS: z.coerce.number().int().min(500).default(700),
   OLLAMA_BASE_URL: z.string().default('http://localhost:11434'),
   OLLAMA_MODEL: z.string().default('moondream'),
   OPENAI_COMPATIBLE_BASE_URL: z.string().optional(),

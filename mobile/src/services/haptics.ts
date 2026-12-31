@@ -1,3 +1,4 @@
+import { Vibration } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
 export const hapticService = {
@@ -46,6 +47,22 @@ export const hapticService = {
     try {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     } catch {}
+  },
+
+  /**
+   * Danger ahead: about a second of the strongest vibration the phone has.
+   * iOS ignores durations, so the pattern is two full-length buzzes back to back.
+   */
+  danger(): void {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(() => {});
+    Vibration.vibrate([0, 500]);
+  },
+
+  /**
+   * Guidance stopped working: two slow, separate buzzes that do not feel like danger
+   */
+  guidanceLost(): void {
+    Vibration.vibrate([0, 1100]);
   },
 
   /**

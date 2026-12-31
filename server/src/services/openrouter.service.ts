@@ -6,14 +6,7 @@ import { BASE_ASSISTIVE_PROMPT, getModePrompt, parseVLMJsonResponse } from './vl
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-export interface LiveFrameResult {
-  changed: boolean;
-  spokenSummary: string;
-  hazardLevel: HazardLevel;
-  hazardDetails: string;
-}
-
-const objectSchema = (properties: Record<string, unknown>) => ({
+export const objectSchema = (properties: Record<string, unknown>) => ({
   type: 'object',
   properties,
   required: Object.keys(properties),
@@ -32,38 +25,46 @@ const ANALYSIS_SCHEMA = objectSchema({
   tags: STRING_LIST_SCHEMA,
 });
 
-const LIVE_SCHEMA = objectSchema({
-  changed: { type: 'boolean' },
-  spokenSummary: { type: 'string' },
-  hazardLevel: HAZARD_LEVEL_SCHEMA,
-  hazardDetails: { type: 'string' },
+const LIVE_ANSWER_SCHEMA = objectSchema({
+  answer: { type: 'string' },
+  goalAction: { type: 'string', enum: ['keep', 'set', 'clear'] },
+  goal: { type: 'string' },
 });
 
-const LIVE_MODE_FOCUS: Record<AssistiveMode, string> = {
-  explore: 'the main objects, people and open path around the user',
-  read: 'visible text, read out verbatim, most prominent first',
-  hazard: 'walking safety: steps, drop-offs, obstacles, traffic and overhead hazards',
-  color: 'the colors, patterns and names of the items in the center of view',
-  ask: 'the main objects, people and open path around the user',
-};
+export interface LiveReply {
+  answer: string;
+  goalAction: 'keep' | 'set' | 'clear';
+  goal: string;
+}
 
-const getLivePrompt = (mode: AssistiveMode, lastSpoken?: string): string => `
-You are IRIS AI, live eyes for a blind person who is moving with their phone camera. This is the latest camera frame. Your spokenSummary is read aloud immediately.
+export interface LiveExchange {
+  question: string;
+  answer: string;
+}
 
-Focus on ${LIVE_MODE_FOCUS[mode]}.
-- One natural spoken sentence, at most 20 words. Give the most useful thing first, with a direction ("ahead", "at your 2 o'clock") and rough distance when it helps.
-- Always mention a real walking hazard, whatever the focus. Use "medium" or "high" only for something that could hurt the user if they keep moving.
-- Describe only what is visible. If the frame is dark, blurry or blocked, say so briefly. Never say the path is clear unless the ground ahead is visible, and do not mention the ground at all when the user is looking at text, an item or a person up close.
-- hazardDetails: a few words naming the hazard, or an empty string.
-
+const getLiveAnswerPrompt = (question: string, earlier: LiveExchange[], goal?: string): string => `
+You are IRIS, the calm, sharp-eyed friend of a blind person who is walking. The image is what their camera sees right now. Your answer is spoken aloud.
 ${
-  lastSpoken
-    ? `You last told the user: ${JSON.stringify(lastSpoken)}
-Set changed to true only if this frame shows something new that is worth saying: a new hazard, a different place, a new person or key object, or new text. Small camera movement, extra detail about the same things or different wording is not a change. When changed is false, use an empty spokenSummary. When true, say only what is new.`
-    : 'This is the first frame, so set changed to true and briefly say where the user is and what is ahead.'
+  earlier.length
+    ? `\nEarlier in this conversation:\n${earlier
+        .map((turn) => `User: ${turn.question}\nYou: ${turn.answer}`)
+        .join('\n')}\n`
+    : ''
+}
+The user now says: ${JSON.stringify(question)}
+
+- Answer in one short sentence, about 12 words or fewer, unless they ask for detail or ask you to read something.
+- Answer first. No greetings, no filler, no repeating the question, no offering more help.
+- Use directions from their point of view and rough distances when they help.
+- If the image does not show it, say so and how to move the phone. Never guess at text you cannot read. Never say the way is clear or safe; say what you can see.
+- The words come from speech recognition in a public place. If they are clearly not meant for you, use an empty answer.
+- When they ask how to go somewhere, give the next step you can see, for example "Turn left at the sign." If you cannot see the way, tell them to turn slowly so you can look. Never tell them to cross a road.
+
+goalAction: "set" when they ask to be taken to or helped to find something ("take me to the exit", "find a chair"), with goal as a short name such as "the exit". "clear" when they have arrived or want to stop. Otherwise "keep". goal is an empty string unless setting it.${
+  goal ? `\nYou are currently guiding them to: ${JSON.stringify(goal)}.` : ''
 }`;
 
-interface CompletionRequest {
+export interface CompletionRequest {
   prompt: string;
   imageUrl?: string;
   model: string;
@@ -71,20 +72,21 @@ interface CompletionRequest {
   schema: Record<string, unknown>;
   maxTokens: number;
   timeoutMs: number;
+  /** Tried in order when the main model is unavailable. Defaults to the Describe models */
+  backupModels?: string[];
+  /** Route to the quickest provider instead of the cheapest */
+  preferFast?: boolean;
 }
 
-const toDataUrl = (base64Image: string, mimeType: string): string | undefined => {
+export const toDataUrl = (base64Image: string, mimeType: string): string | undefined => {
   const clean = base64Image.replace(/^data:image\/[a-z]+;base64,/, '');
   return clean ? `data:${mimeType};base64,${clean}` : undefined;
 };
 
-/** Send one image + prompt. Throws on any failure so callers never present a guess as a result. */
-const complete = async (request: CompletionRequest): Promise<string> => {
-  const startTime = Date.now();
+const sendRequest = async (request: CompletionRequest, stream: boolean): Promise<Response> => {
   // OpenRouter tries these in order. Including the main model gives Live a backup too
-  const models = [
-    ...new Set([request.model, env.OPENROUTER_FALLBACK_MODEL, env.OPENROUTER_MODEL]),
-  ].filter(Boolean);
+  const backups = request.backupModels ?? [env.OPENROUTER_FALLBACK_MODEL, env.OPENROUTER_MODEL];
+  const models = [...new Set([request.model, ...backups])].filter(Boolean);
 
   const response = await fetch(OPENROUTER_URL, {
     method: 'POST',
@@ -106,6 +108,7 @@ const complete = async (request: CompletionRequest): Promise<string> => {
         },
       ],
       max_tokens: request.maxTokens,
+      stream,
       // Speed matters more than deliberation when someone is waiting to hear the answer
       reasoning: { effort: 'none' },
       response_format: {
@@ -113,7 +116,11 @@ const complete = async (request: CompletionRequest): Promise<string> => {
         json_schema: { name: request.schemaName, strict: true, schema: request.schema },
       },
       // Camera images are private: only use providers that do not retain them for training
-      provider: { require_parameters: true, data_collection: 'deny' },
+      provider: {
+        require_parameters: true,
+        data_collection: 'deny',
+        ...(request.preferFast ? { sort: { by: 'latency', partition: 'model' } } : {}),
+      },
     }),
     signal: AbortSignal.timeout(request.timeoutMs),
   });
@@ -122,7 +129,13 @@ const complete = async (request: CompletionRequest): Promise<string> => {
     const body = await response.text();
     throw new Error(`OpenRouter returned HTTP ${response.status}: ${body.slice(0, 300)}`);
   }
+  return response;
+};
 
+/** Send one image + prompt. Throws on any failure so callers never present a guess as a result. */
+const complete = async (request: CompletionRequest): Promise<string> => {
+  const startTime = Date.now();
+  const response = await sendRequest(request, false);
   const data = (await response.json()) as any;
   const choice = data.choices?.[0];
   const content = choice?.message?.content;
@@ -141,6 +154,61 @@ const complete = async (request: CompletionRequest): Promise<string> => {
     `✅ OpenRouter [${data.model}] ${request.schemaName} in ${Date.now() - startTime}ms, cost $${data.usage?.cost ?? 'unknown'}`
   );
   return content;
+};
+
+export interface StreamResult {
+  content: string;
+  model: string;
+  cost?: number;
+}
+
+/**
+ * Same as complete(), but calls onText with everything received so far as it arrives, so a
+ * warning can go out before the reply has finished.
+ */
+export const streamCompletion = async (
+  request: CompletionRequest,
+  onText: (textSoFar: string, model: string) => void
+): Promise<StreamResult> => {
+  const response = await sendRequest(request, true);
+  if (!response.body) throw new Error('OpenRouter returned no stream');
+
+  const decoder = new TextDecoder();
+  let buffered = '';
+  let content = '';
+  let model = request.model;
+  let cost: number | undefined;
+  let finishReason: string | undefined;
+
+  const readLine = (line: string): void => {
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    const event = JSON.parse(payload);
+    const choice = event.choices?.[0];
+    if (event.error || choice?.error) {
+      throw new Error(`OpenRouter error: ${(event.error || choice.error).message}`);
+    }
+    model = event.model ?? model;
+    cost = event.usage?.cost ?? cost;
+    finishReason = choice?.finish_reason ?? finishReason;
+    if (choice?.delta?.content) {
+      content += choice.delta.content;
+      onText(content, model);
+    }
+  };
+
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    buffered += decoder.decode(chunk, { stream: true });
+    const lines = buffered.split('\n');
+    buffered = lines.pop() ?? '';
+    lines.forEach(readLine);
+  }
+  readLine(buffered);
+
+  if (!content.trim()) throw new Error('OpenRouter returned an empty reply');
+  if (finishReason === 'length') throw new Error('OpenRouter reply was cut off');
+  return { content, model, cost };
 };
 
 export const openRouterService = {
@@ -168,25 +236,25 @@ export const openRouterService = {
     return parseVLMJsonResponse(content, mode);
   },
 
-  /** Short update for Live mode, aware of what the user was last told */
-  async describeLiveFrame(
+  /** A spoken Live question, when Gemini Live is unavailable. Empty when it was not for IRIS. */
+  async answerLive(
     base64Image: string,
-    mode: AssistiveMode,
-    lastSpoken?: string,
-    model = env.OPENROUTER_LIVE_MODEL
-  ): Promise<LiveFrameResult> {
-    const imageUrl = toDataUrl(base64Image, 'image/jpeg');
-    if (!imageUrl) throw new Error('No image was provided');
-
+    question: string,
+    earlier: LiveExchange[],
+    goal?: string
+  ): Promise<LiveReply> {
     const content = await complete({
-      prompt: getLivePrompt(mode, lastSpoken),
-      imageUrl,
-      model,
-      schemaName: 'live_update',
-      schema: LIVE_SCHEMA,
-      maxTokens: 300,
+      prompt: getLiveAnswerPrompt(question, earlier, goal),
+      imageUrl: toDataUrl(base64Image, 'image/jpeg'),
+      model: env.OPENROUTER_LIVE_MODEL,
+      schemaName: 'live_answer',
+      schema: LIVE_ANSWER_SCHEMA,
+      backupModels: [env.OPENROUTER_GUARD_MODEL],
+      maxTokens: 500,
       timeoutMs: 10000,
+      preferFast: true,
     });
-    return JSON.parse(content) as LiveFrameResult;
+    const reply = JSON.parse(content) as LiveReply;
+    return { ...reply, answer: reply.answer.trim(), goal: reply.goal.trim() };
   },
 };

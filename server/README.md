@@ -86,9 +86,13 @@ cp .env.example .env
 | `OPENROUTER_API_KEY` | OpenRouter API key | required for `openrouter` |
 | `OPENROUTER_MODEL` | Vision model for Describe and Ask | `anthropic/claude-haiku-5.5` |
 | `OPENROUTER_FALLBACK_MODEL` | Used when the main model is unavailable | `openai/gpt-6-luna` |
-| `OPENROUTER_LIVE_MODEL` | Vision model for Live mode | `openai/gpt-6-luna` |
-| `LIVE_MIN_INTERVAL_MS` | Minimum gap between Live frames | `2500` |
-| `GEMINI_API_KEY` | Google GenAI API key, for `AI_PROVIDER=gemini` | `optional` |
+| `OPENROUTER_LIVE_MODEL` | Live answers when Gemini Live is unavailable | `openai/gpt-6-luna` |
+| `OPENROUTER_GUARD_MODEL` | Live danger checks and walking guidance | `google/gemini-3.1-flash-lite` |
+| `OPENROUTER_GUARD_BACKUP_MODEL` | Backup for danger checks. It never announces stairs as up or down | `openai/gpt-6-luna` |
+| `LIVE_MIN_INTERVAL_MS` | Minimum gap between Live danger checks | `700` |
+| `GEMINI_API_KEY` | Google GenAI API key, for Live conversation and `AI_PROVIDER=gemini`. Needs billing enabled | `optional` |
+| `GEMINI_LIVE_MODEL` | Voice model for Live conversation | `gemini-4-live` |
+| `GEMINI_LIVE_FALLBACK_MODEL` | Tried when the main Live model is unavailable | `gemini-3.8-live` |
 | `EXPO_ACCESS_TOKEN`| Expo Push Notification access token | `optional` |
 
 ### 3. Run Development Server
