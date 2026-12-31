@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { DEFAULT_SERVER_URL } from './serverHost';
 import { AssistiveMode, VisionResponse } from './api';
 
 export type WebSocketStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -10,11 +10,11 @@ export interface StreamListener {
   onTranscriptionChunk?: (chunk: string, fullText: string) => void;
   onAudioChunk?: (data: { audioPcm24k: string; mimeType: string }) => void;
   onInterrupted?: () => void;
+  onError?: (source: 'query' | 'live', message?: string) => void;
   onSessionStatus?: (status: string, message?: string) => void;
 }
 
-const DEFAULT_HOST = Platform.OS === 'android' ? '10.0.2.2' : 'localhost';
-let currentWsUrl = `ws://${DEFAULT_HOST}:5000/ws`;
+let currentWsUrl = `${DEFAULT_SERVER_URL.replace(/^http/, 'ws')}/ws`;
 
 export const getWsUrl = (): string => currentWsUrl;
 export const setWsUrl = (url: string): void => {
@@ -43,7 +43,7 @@ class IrisWebSocketClient {
 
       this.socket.onopen = () => {
         this.setStatus('connected');
-        console.log('🔌 Connected to IRIS AI WebSocket (Gemini Live Stream Engine)');
+        console.log('🔌 Connected to IRIS AI WebSocket');
       };
 
       this.socket.onmessage = (event) => {
@@ -97,7 +97,7 @@ class IrisWebSocketClient {
   }
 
   /**
-   * Start dedicated Gemini Live session
+   * Start a Live session
    */
   public startLiveSession(mode: AssistiveMode = 'explore'): void {
     this.isLiveSessionRunning = true;
@@ -116,7 +116,7 @@ class IrisWebSocketClient {
   }
 
   /**
-   * Stop active Gemini Live session
+   * Stop the active Live session
    */
   public stopLiveSession(): void {
     this.isLiveSessionRunning = false;
@@ -150,7 +150,7 @@ class IrisWebSocketClient {
   }
 
   /**
-   * Send continuous video/camera frame to Gemini Live
+   * Send continuous video/camera frame for Live guidance
    */
   public sendFrame(base64Image: string, mode: AssistiveMode = 'explore'): void {
     if (!this.socket || this.status !== 'connected') {
@@ -217,6 +217,14 @@ class IrisWebSocketClient {
         break;
       }
 
+      // The server could not answer a question or keep Live guidance going
+      case 'ERROR': {
+        for (const listener of this.listeners) {
+          listener.onError?.(msg.source === 'live' ? 'live' : 'query', msg.message);
+        }
+        break;
+      }
+
       // Status updates
       case 'STATUS_UPDATE': {
         for (const listener of this.listeners) {
@@ -237,6 +245,7 @@ class IrisWebSocketClient {
           hazardDetails: msg.hazardDetails,
           detectedEntities: msg.detectedEntities,
           tags: msg.tags,
+          live: msg.live === true,
           createdAt: msg.timestamp || new Date().toISOString(),
         };
         for (const listener of this.listeners) {

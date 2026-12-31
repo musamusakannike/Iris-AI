@@ -10,6 +10,7 @@ import { GlassSurface } from "../components/glass-surface";
 import { ModeSelector } from "../components/mode-selector";
 import { colors } from "../theme/colors";
 import { useIrisStore } from "../store/useIrisStore";
+import { captureFrame } from "../services/capture";
 import { apiService, AssistiveMode } from "../services/api";
 import { speechService } from "../services/speech";
 import { hapticService } from "../services/haptics";
@@ -136,6 +137,11 @@ const MENU_ACTIONS = [
   { id: "settings", title: "Settings", image: "gearshape" },
 ] as const;
 
+const LIVE_FRAME_GAP_MS = 800;
+const LIVE_FAILURES_BEFORE_WARNING = 4;
+const LIVE_LOST_MESSAGE =
+  "Live guidance has stopped working. I'll keep trying to reconnect.";
+
 export default function IrisHomeScreen() {
   const router = useRouter();
   const [permission, requestPermission] = useCameraPermissions();
@@ -145,7 +151,7 @@ export default function IrisHomeScreen() {
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const speechTextRef = useRef("");
   const lastTapRef = useRef<number>(0);
-  const liveScanTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const queryPendingRef = useRef(false);
 
   const {
     activeMode,
@@ -161,6 +167,7 @@ export default function IrisHomeScreen() {
     toggleTorch,
     currentDescription,
     setCurrentDescription,
+    receiveLiveUpdate,
     clearCurrentDescription,
     speakDescription,
     stopSpeaking,
@@ -173,6 +180,16 @@ export default function IrisHomeScreen() {
     );
   }, []);
 
+  const reportFailure = useCallback(() => {
+    queryPendingRef.current = false;
+    setIsProcessing(false);
+    setAiState("error");
+    hapticService.error();
+    speechService.announce(
+      "Sorry, unable to analyze right now. Please try again.",
+    );
+  }, []);
+
   useEffect(() => {
     const unsubscribe = irisWebSocket.subscribe({
       onTranscriptionChunk: (chunk, fullText) => {
@@ -180,9 +197,25 @@ export default function IrisHomeScreen() {
         setIsProcessing(false);
       },
       onDescription: (data) => {
+        if (data.live) {
+          receiveLiveUpdate(data);
+          return;
+        }
+        queryPendingRef.current = false;
         setCurrentDescription(data);
         clearLiveStreamingTranscript();
         setIsProcessing(false);
+      },
+      onError: (source) => {
+        if (source === "query") reportFailure();
+        else if (useIrisStore.getState().isLiveScanning) {
+          hapticService.error();
+          speechService.announce(LIVE_LOST_MESSAGE);
+        }
+      },
+      onStatusChange: (status) => {
+        // A question sent on a dropped connection will never be answered
+        if (status !== "connected" && queryPendingRef.current) reportFailure();
       },
       onHazardAlert: () => {
         hapticService.warning();
@@ -218,33 +251,24 @@ export default function IrisHomeScreen() {
   }, []);
 
   const captureAndAnalyze = useCallback(
-    async (mode: AssistiveMode, query?: string, isStream = false) => {
+    async (mode: AssistiveMode, query?: string) => {
       if (!cameraRef.current) return;
 
-      if (!isStream) {
-        setIsProcessing(true);
-        setAiState("thinking");
-        hapticService.triggerStart();
-        speechService.announce("Analyzing scene...");
-      }
+      setIsProcessing(true);
+      setAiState("thinking");
+      hapticService.triggerStart();
+      speechService.announce("Analyzing scene...");
 
       try {
-        const photo = await cameraRef.current.takePictureAsync({
-          base64: true,
-          quality: 0.5,
-          shutterSound: false,
-        });
-
-        if (!photo?.base64) throw new Error("Could not capture frame");
-        const base64Data = photo.base64;
+        // Small text needs more pixels, and a question may be about text
+        const base64Data = await captureFrame(
+          cameraRef.current,
+          mode === "read" || mode === "ask" ? 1600 : 1280,
+        );
 
         if (query && irisWebSocket.getStatus() === "connected") {
+          queryPendingRef.current = true;
           irisWebSocket.sendVoiceQuery(base64Data, query, mode);
-          return;
-        }
-
-        if (isStream && irisWebSocket.getStatus() === "connected") {
-          irisWebSocket.sendFrame(base64Data, mode);
           return;
         }
 
@@ -256,39 +280,54 @@ export default function IrisHomeScreen() {
         setIsProcessing(false);
       } catch (err) {
         console.warn("Capture & analyze error:", err);
-        setIsProcessing(false);
-        setAiState("error");
-        hapticService.error();
-        speechService.announce(
-          "Sorry, unable to analyze right now. Please try again.",
-        );
+        reportFailure();
       }
     },
     [],
   );
 
+  // Live guidance: send frames one after another until Live is turned off
   useEffect(() => {
-    if (isLiveScanning) {
-      const runContinuousScan = async () => {
-        if (isProcessing) return;
-        try {
-          await captureAndAnalyze(activeMode, undefined, true);
-        } catch {}
-      };
-      runContinuousScan();
-      liveScanTimerRef.current = setInterval(runContinuousScan, 1200);
-    } else if (liveScanTimerRef.current) {
-      clearInterval(liveScanTimerRef.current);
-      liveScanTimerRef.current = null;
-    }
+    if (!isLiveScanning) return;
+    let cancelled = false;
 
-    return () => {
-      if (liveScanTimerRef.current) {
-        clearInterval(liveScanTimerRef.current);
-        liveScanTimerRef.current = null;
+    const run = async () => {
+      let failures = 0;
+      while (!cancelled) {
+        // Read fresh state each time so a mode change or question applies to the next frame
+        const { activeMode: mode, aiState } = useIrisStore.getState();
+        const userIsAsking = aiState === "listening" || aiState === "thinking";
+
+        if (!userIsAsking && cameraRef.current) {
+          try {
+            if (irisWebSocket.getStatus() !== "connected") {
+              throw new Error("Not connected to the server");
+            }
+            const frame = await captureFrame(
+              cameraRef.current,
+              mode === "read" ? 1600 : 1024,
+            );
+            if (cancelled) return;
+            irisWebSocket.sendFrame(frame, mode);
+            failures = 0;
+          } catch (err) {
+            failures += 1;
+            console.warn("Live frame error:", err);
+            if (failures === LIVE_FAILURES_BEFORE_WARNING) {
+              hapticService.error();
+              speechService.announce(LIVE_LOST_MESSAGE);
+            }
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, LIVE_FRAME_GAP_MS));
       }
     };
-  }, [isLiveScanning, activeMode, isProcessing, captureAndAnalyze]);
+    run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isLiveScanning]);
 
   const handleDescribePress = () => {
     if (isProcessing) return;

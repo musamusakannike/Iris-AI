@@ -1,16 +1,17 @@
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
-import { AssistiveMode, HazardLevel } from '../models/scan.model';
+import { AssistiveMode } from '../models/scan.model';
 import { geminiService, VisionAnalysisResult, generateMockAssistiveResponse } from './gemini.service';
 import { vlmService } from './vlm.service';
+import { openRouterService } from './openrouter.service';
 
 export { VisionAnalysisResult, generateMockAssistiveResponse };
 
 export const aiVisionService = {
   /**
    * Universal vision analysis gateway
-   * Routes to configured AI_PROVIDER (Ollama / OpenAI-Compatible VLM / Gemini / Mock)
-   * with automatic fallback failover to guarantee 100% uptime for blind users.
+   * Routes to configured AI_PROVIDER (OpenRouter / Ollama / OpenAI-Compatible VLM / Gemini / Mock).
+   * Throws when no provider can answer, so the app can tell the user it failed.
    */
   async analyzeAssistiveImage(
     base64Image: string,
@@ -22,6 +23,11 @@ export const aiVisionService = {
 
     logger.info(`🎯 AI Vision Dispatcher selected provider: [${provider}] for mode: [${mode}]`);
 
+    // 0. OpenRouter (tries OPENROUTER_FALLBACK_MODEL itself if the main model fails)
+    if (provider === 'openrouter') {
+      return openRouterService.analyze(base64Image, mimeType, mode, customQuery);
+    }
+
     // 1. Ollama Self-Hosted VLM (Moondream, Qwen2.5-VL)
     if (provider === 'ollama') {
       try {
@@ -30,7 +36,7 @@ export const aiVisionService = {
         logger.warn(
           `⚠️ Primary Ollama provider failed (${ollamaErr.message}). Initiating fallback sequence...`
         );
-        return this.fallbackInference(base64Image, mimeType, mode, customQuery);
+        return this.fallbackInference(base64Image, mimeType, mode, customQuery, ollamaErr);
       }
     }
 
@@ -47,25 +53,13 @@ export const aiVisionService = {
         logger.warn(
           `⚠️ OpenAI-compatible VLM provider failed (${customVlmErr.message}). Initiating fallback sequence...`
         );
-        return this.fallbackInference(base64Image, mimeType, mode, customQuery);
+        return this.fallbackInference(base64Image, mimeType, mode, customQuery, customVlmErr);
       }
     }
 
     // 3. Google Gemini Cloud API
     if (provider === 'gemini') {
-      try {
-        return await geminiService.analyzeAssistiveImage(
-          base64Image,
-          mimeType,
-          mode,
-          customQuery
-        );
-      } catch (geminiErr: any) {
-        logger.warn(
-          `⚠️ Gemini API failed (${geminiErr.message}). Falling back to local assistive engine.`
-        );
-        return generateMockAssistiveResponse(mode, customQuery);
-      }
+      return geminiService.analyzeAssistiveImage(base64Image, mimeType, mode, customQuery);
     }
 
     // 4. Mock / Offline Mode
@@ -74,32 +68,20 @@ export const aiVisionService = {
   },
 
   /**
-   * Resilient fallback sequence when primary self-hosted VLM fails
+   * Try Gemini when a self-hosted VLM fails, otherwise surface the original error
    */
   async fallbackInference(
     base64Image: string,
     mimeType: string,
     mode: AssistiveMode,
-    customQuery?: string
+    customQuery: string | undefined,
+    originalError: Error
   ): Promise<VisionAnalysisResult> {
-    // Try Gemini if API key is configured
     if (env.GEMINI_API_KEY && env.GEMINI_API_KEY !== 'missing-api-key') {
-      try {
-        logger.info('🔄 Attempting fallback to Gemini API...');
-        return await geminiService.analyzeAssistiveImage(
-          base64Image,
-          mimeType,
-          mode,
-          customQuery
-        );
-      } catch (geminiErr: any) {
-        logger.warn('⚠️ Fallback Gemini API failed:', geminiErr.message);
-      }
+      logger.info('🔄 Attempting fallback to Gemini API...');
+      return geminiService.analyzeAssistiveImage(base64Image, mimeType, mode, customQuery);
     }
-
-    // Otherwise use on-device assistive mock
-    logger.info('🛡️ Providing immediate local assistive fallback response.');
-    return generateMockAssistiveResponse(mode, customQuery);
+    throw originalError;
   },
 
   /**
@@ -107,6 +89,7 @@ export const aiVisionService = {
    */
   async getProviderStatus(): Promise<{
     activeProvider: string;
+    openRouter?: { model: string; liveModel: string; fallbackModel: string };
     ollamaStatus?: { available: boolean; models: string[]; error?: string };
     geminiConfigured: boolean;
   }> {
@@ -115,12 +98,20 @@ export const aiVisionService = {
     );
 
     let ollamaStatus = undefined;
-    if (env.AI_PROVIDER === 'ollama' || env.OLLAMA_BASE_URL) {
+    if (env.AI_PROVIDER === 'ollama') {
       ollamaStatus = await vlmService.checkOllamaHealth();
     }
 
     return {
       activeProvider: env.AI_PROVIDER,
+      openRouter:
+        env.AI_PROVIDER === 'openrouter'
+          ? {
+              model: env.OPENROUTER_MODEL,
+              liveModel: env.OPENROUTER_LIVE_MODEL,
+              fallbackModel: env.OPENROUTER_FALLBACK_MODEL,
+            }
+          : undefined,
       ollamaStatus,
       geminiConfigured,
     };

@@ -43,6 +43,7 @@ server/
     │   ├── index.ts        # Master router mounted at /api/v1
     │   └── health.route.ts # Healthcheck endpoint with DB status & metrics
     ├── services/
+    │   ├── openrouter.service.ts       # OpenRouter vision client (Describe, Ask, Live)
     │   ├── gemini.service.ts           # Google GenAI (Gemini) client & helpers
     │   ├── pushNotification.service.ts # Expo Push Notification service
     │   └── websocket.service.ts        # WebSocket (ws) server & client manager
@@ -81,7 +82,13 @@ cp .env.example .env
 | `CORS_ORIGIN` | Allowed CORS origins (comma-separated or `*`) | `*` |
 | `JWT_SECRET` | Secret key for JWT signing | `...` |
 | `JWT_EXPIRES_IN` | Default token expiration | `7d` |
-| `GEMINI_API_KEY` | Google GenAI API key | `optional` |
+| `AI_PROVIDER` | `openrouter`, `ollama`, `gemini`, `openai-compatible` or `mock` | `openrouter` |
+| `OPENROUTER_API_KEY` | OpenRouter API key | required for `openrouter` |
+| `OPENROUTER_MODEL` | Vision model for Describe and Ask | `anthropic/claude-haiku-5.5` |
+| `OPENROUTER_FALLBACK_MODEL` | Used when the main model is unavailable | `openai/gpt-6-luna` |
+| `OPENROUTER_LIVE_MODEL` | Vision model for Live mode | `openai/gpt-6-luna` |
+| `LIVE_MIN_INTERVAL_MS` | Minimum gap between Live frames | `2500` |
+| `GEMINI_API_KEY` | Google GenAI API key, for `AI_PROVIDER=gemini` | `optional` |
 | `EXPO_ACCESS_TOKEN`| Expo Push Notification access token | `optional` |
 
 ### 3. Run Development Server

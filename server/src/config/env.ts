@@ -14,7 +14,15 @@ const envSchema = z.object({
   JWT_EXPIRES_IN: z.string().default('7d'),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_LIVE_MODEL: z.string().default('gemini-3.1-flash-live-preview'),
-  AI_PROVIDER: z.enum(['ollama', 'gemini', 'openai-compatible', 'mock']).default('ollama'),
+  AI_PROVIDER: z
+    .enum(['openrouter', 'ollama', 'gemini', 'openai-compatible', 'mock'])
+    .default('openrouter'),
+  OPENROUTER_API_KEY: z.string().trim().optional(),
+  OPENROUTER_MODEL: z.string().default('anthropic/claude-haiku-5.5'),
+  OPENROUTER_FALLBACK_MODEL: z.string().default('openai/gpt-6-luna'),
+  OPENROUTER_LIVE_MODEL: z.string().default('openai/gpt-6-luna'),
+  // Minimum gap between live frames sent to the model; lower is more responsive but costs more
+  LIVE_MIN_INTERVAL_MS: z.coerce.number().int().min(500).default(2500),
   OLLAMA_BASE_URL: z.string().default('http://localhost:11434'),
   OLLAMA_MODEL: z.string().default('moondream'),
   OPENAI_COMPATIBLE_BASE_URL: z.string().optional(),
@@ -22,6 +30,14 @@ const envSchema = z.object({
   OPENAI_COMPATIBLE_MODEL: z.string().default('moondream'),
   EXPO_ACCESS_TOKEN: z.string().optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+}).superRefine((value, ctx) => {
+  if (value.AI_PROVIDER === 'openrouter' && !value.OPENROUTER_API_KEY) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['OPENROUTER_API_KEY'],
+      message: 'OPENROUTER_API_KEY is required when AI_PROVIDER=openrouter',
+    });
+  }
 });
 
 const parseEnv = () => {
