@@ -133,7 +133,8 @@ Format your output as valid JSON matching this schema:
 };
 
 /**
- * Generate intelligent fallback responses for development/offline mode
+ * Sample responses for AI_PROVIDER=mock only. Never use these when a real provider fails:
+ * a blind user cannot tell an invented scene from a real one.
  */
 export const generateMockAssistiveResponse = (
   mode: AssistiveMode,
@@ -227,10 +228,7 @@ export const geminiService = {
     const cleanBase64 = base64Image.replace(/^data:image\/[a-z]+;base64,/, '');
 
     if (!ai) {
-      logger.info(
-        'ℹ️ GEMINI_API_KEY not configured or offline. Generating realistic assistive response.'
-      );
-      return generateMockAssistiveResponse(mode, customQuery);
+      throw new Error('GEMINI_API_KEY is not configured');
     }
 
     const startTime = Date.now();
@@ -315,7 +313,7 @@ export const geminiService = {
       errorDetails: lastError?.error,
     });
 
-    return generateMockAssistiveResponse(mode, customQuery);
+    throw new Error(`All Gemini models failed: ${lastError?.message || 'unknown error'}`);
   },
 
   /**

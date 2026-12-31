@@ -90,7 +90,7 @@ export class GeminiLiveService {
    * Check if Gemini Live is configured and available
    */
   public isConfigured(): boolean {
-    return this.getClient() !== null;
+    return env.AI_PROVIDER === 'gemini' && this.getClient() !== null;
   }
 
   /**

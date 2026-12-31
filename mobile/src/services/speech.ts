@@ -23,6 +23,8 @@ export interface VoiceInfo {
 
 class SpeechService {
   private isSpeaking = false;
+  private utteranceId = 0;
+  private onFinished?: () => void;
   private currentRate = 1.0;
   private currentPitch = 1.0;
   private currentVoice?: string;
@@ -33,6 +35,11 @@ class SpeechService {
     this.currentRate = rate;
     this.currentPitch = pitch;
     this.currentVoice = voice && voice !== 'default' ? voice : undefined;
+  }
+
+  /** Called whenever an utterance plays to the end (not when it is interrupted) */
+  public setOnFinished(callback: () => void): void {
+    this.onFinished = callback;
   }
 
   /**
@@ -201,9 +208,14 @@ class SpeechService {
   public async speak(text: string, options?: SpeechOptions): Promise<void> {
     if (!text || text.trim().length === 0) return;
 
+    // Late callbacks from an interrupted utterance must not affect the one that replaced it
+    const id = ++this.utteranceId;
+    const isCurrent = () => id === this.utteranceId;
+
     try {
       // Stop previous utterance
       await this.stop();
+      if (!isCurrent()) return;
 
       this.isSpeaking = true;
 
@@ -212,15 +224,19 @@ class SpeechService {
         pitch: options?.pitch ?? this.currentPitch,
         language: options?.language ?? 'en-US',
         onDone: () => {
+          if (!isCurrent()) return;
           this.isSpeaking = false;
           options?.onDone?.();
+          this.onFinished?.();
         },
         onStopped: () => {
-          this.isSpeaking = false;
+          if (isCurrent()) this.isSpeaking = false;
         },
         onError: (err) => {
+          if (!isCurrent()) return;
           this.isSpeaking = false;
           options?.onError?.(err);
+          this.onFinished?.();
         },
       };
 
@@ -240,6 +256,7 @@ class SpeechService {
         speakOptions.voice = selectedVoice;
       }
 
+      if (!isCurrent()) return;
       Speech.speak(text, speakOptions);
     } catch (error) {
       this.isSpeaking = false;

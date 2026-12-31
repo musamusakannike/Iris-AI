@@ -7,6 +7,12 @@ import { irisWebSocket } from '../services/websocket';
 
 export type AIState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'error';
 
+/** Newest Live update waiting for the current sentence, question or answer to finish */
+let pendingLiveUpdate: VisionResponse | null = null;
+
+const isUrgent = (desc: VisionResponse | null): boolean =>
+  desc?.hazardLevel === 'medium' || desc?.hazardLevel === 'high';
+
 const SETTINGS_STORAGE_KEY = '@iris_user_settings_v1';
 
 interface IrisState {
@@ -33,6 +39,7 @@ interface IrisState {
   clearLiveStreamingTranscript: () => void;
   toggleTorch: () => void;
   setCurrentDescription: (desc: VisionResponse | null) => void;
+  receiveLiveUpdate: (desc: VisionResponse) => void;
   clearCurrentDescription: () => void;
   setHazardAlert: (alert: { level: string; details: string } | null) => void;
   dismissHazardAlert: () => void;
@@ -72,8 +79,9 @@ export const useIrisStore = create<IrisState>((set, get) => ({
 
   setActiveMode: (mode: AssistiveMode) => {
     set({ activeMode: mode });
+    pendingLiveUpdate = null;
     hapticService.selection();
-    // Notify Gemini Live session about mode change if active
+    // Notify the Live session about mode change if active
     irisWebSocket.setMode(mode);
 
     const modeNames: Record<AssistiveMode, string> = {
@@ -88,10 +96,12 @@ export const useIrisStore = create<IrisState>((set, get) => ({
 
   setAiState: (aiState: AIState) => {
     set({ aiState });
+    if (aiState === 'idle' && !speechService.getSpeakingStatus()) presentPendingLiveUpdate();
   },
 
   toggleLiveScanning: () => {
     const nextState = !get().isLiveScanning;
+    pendingLiveUpdate = null;
     set({
       isLiveScanning: nextState,
       isGeminiLiveStreaming: nextState,
@@ -101,7 +111,7 @@ export const useIrisStore = create<IrisState>((set, get) => ({
 
     if (nextState) {
       irisWebSocket.startLiveSession(get().activeMode);
-      speechService.announce('Gemini Live mode active. Continuous real-time assistance.');
+      speechService.announce('Live mode active.');
     } else {
       irisWebSocket.stopLiveSession();
       speechService.stop();
@@ -160,7 +170,24 @@ export const useIrisStore = create<IrisState>((set, get) => ({
     }
   },
 
+  receiveLiveUpdate: (desc: VisionResponse) => {
+    const { isLiveScanning, aiState } = get();
+    if (!isLiveScanning) return;
+
+    const userIsAsking = aiState === 'listening' || aiState === 'thinking';
+    const canSpeakNow = !userIsAsking && (isUrgent(desc) || !speechService.getSpeakingStatus());
+
+    if (canSpeakNow) {
+      pendingLiveUpdate = null;
+      get().setCurrentDescription(desc);
+    } else if (isUrgent(desc) || !isUrgent(pendingLiveUpdate)) {
+      // Keep only the newest update, but never replace a hazard with something routine
+      pendingLiveUpdate = desc;
+    }
+  },
+
   clearCurrentDescription: () => {
+    pendingLiveUpdate = null;
     speechService.stop();
     set({ currentDescription: null, currentSpokenText: '', aiState: 'idle' });
   },
@@ -261,7 +288,18 @@ export const useIrisStore = create<IrisState>((set, get) => ({
   },
 
   stopSpeaking: async () => {
+    pendingLiveUpdate = null;
     await speechService.stop();
     set({ aiState: 'idle' });
   },
 }));
+
+function presentPendingLiveUpdate(): void {
+  const update = pendingLiveUpdate;
+  if (!update) return;
+  pendingLiveUpdate = null;
+  // Queued again if the user is asking something, dropped if Live was turned off
+  useIrisStore.getState().receiveLiveUpdate(update);
+}
+
+speechService.setOnFinished(presentPendingLiveUpdate);

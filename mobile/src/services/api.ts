@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Platform } from 'react-native';
+import { DEFAULT_SERVER_URL } from './serverHost';
 
 export type AssistiveMode = 'explore' | 'read' | 'hazard' | 'color' | 'ask';
 export type HazardLevel = 'none' | 'low' | 'medium' | 'high';
@@ -16,6 +16,8 @@ export interface VisionResponse {
   detectedEntities?: string[];
   tags?: string[];
   createdAt: string;
+  /** Continuous Live mode update rather than an answer the user asked for */
+  live?: boolean;
 }
 
 export interface UserSettings {
@@ -30,9 +32,7 @@ export interface UserSettings {
   preferredMode: 'explore' | 'read' | 'hazard' | 'color';
 }
 
-// Default to localhost or Android emulator host 10.0.2.2
-const DEFAULT_HOST = Platform.OS === 'android' ? '10.0.2.2' : 'localhost';
-let currentBaseUrl = `http://172.20.10.4:5000/api/v1`;
+let currentBaseUrl = `${DEFAULT_SERVER_URL}/api/v1`;
 
 export const getApiBaseUrl = (): string => currentBaseUrl;
 
@@ -41,7 +41,8 @@ export const setApiBaseUrl = (url: string): void => {
 };
 
 const client = axios.create({
-  timeout: 15000,
+  // Longer than the server's own AI timeout, so its error arrives first
+  timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -68,9 +69,9 @@ export const apiService = {
       }
       throw new Error(response.data?.message || 'Failed to analyze scene');
     } catch (err: any) {
-      console.warn('API error analyzing scene, using local assistive engine:', err.message);
-      // Local fallback for smooth offline / demo experience
-      return generateLocalFallback(mode, prompt);
+      // Never substitute a sample answer: the user would take it for the real scene
+      console.warn('API error analyzing scene:', err.message);
+      throw err;
     }
   },
 
@@ -92,8 +93,8 @@ export const apiService = {
       }
       throw new Error(response.data?.message || 'Failed to answer visual question');
     } catch (err: any) {
-      console.warn('API error asking question, using local fallback:', err.message);
-      return generateLocalFallback('ask', question);
+      console.warn('API error asking question:', err.message);
+      throw err;
     }
   },
 
@@ -178,60 +179,4 @@ export const apiService = {
     } catch {}
     return null;
   },
-};
-
-const generateLocalFallback = (mode: AssistiveMode, query?: string): VisionResponse => {
-  const timestamp = new Date().toISOString();
-  switch (mode) {
-    case 'read':
-      return {
-        mode: 'read',
-        spokenSummary: 'Heading detected: IRIS AI Vision System. Ready to assist.',
-        response: 'Heading: IRIS AI Vision System.\nBody: Accessible vision guidance.',
-        hazardLevel: 'none',
-        detectedEntities: ['sign', 'text'],
-        createdAt: timestamp,
-      };
-    case 'hazard':
-      return {
-        mode: 'hazard',
-        spokenSummary: 'Walking path ahead is clear. Small chair leg to your 2 o\'clock.',
-        response: 'Ground is level. Obstacle at 2 o\'clock about 4 feet away.',
-        hazardLevel: 'low',
-        hazardDetails: 'Chair leg at 2 o\'clock position.',
-        detectedEntities: ['floor', 'chair'],
-        createdAt: timestamp,
-      };
-    case 'color':
-      return {
-        mode: 'color',
-        spokenSummary: 'The item in front of you is royal blue with white borders.',
-        response: 'Primary color: Royal Blue (#2563EB). Secondary: White (#FFFFFF).',
-        hazardLevel: 'none',
-        detectedEntities: ['clothing/item', 'blue color'],
-        createdAt: timestamp,
-      };
-    case 'ask':
-      return {
-        mode: 'ask',
-        question: query,
-        spokenSummary: query
-          ? `Regarding "${query}": The scene contains a clear hallway with an open doorway 5 feet ahead.`
-          : 'You are facing an open corridor with good lighting.',
-        response: `Answer to "${query || 'query'}": Open pathway directly ahead.`,
-        hazardLevel: 'none',
-        detectedEntities: ['doorway', 'path'],
-        createdAt: timestamp,
-      };
-    case 'explore':
-    default:
-      return {
-        mode: 'explore',
-        spokenSummary: 'You are in an open room. Directly ahead is a walkway. To your left is a chair.',
-        response: 'At 12 o\'clock: open pathway. At 9 o\'clock: chair. Lighting is clear.',
-        hazardLevel: 'none',
-        detectedEntities: ['room', 'chair', 'walkway'],
-        createdAt: timestamp,
-      };
-  }
 };
